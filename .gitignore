@@ -1,0 +1,24 @@
+# Environment variables & local secrets (NEVER commit)
+*.env
+!.env.example
+firmware/include/secrets.h
+
+# PlatformIO build artifacts
+.pio/
+firmware/.pio/
+
+# Python virtual environments & caches
+.venv/
+venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
