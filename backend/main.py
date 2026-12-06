@@ -1,6 +1,6 @@
 """
 HoloAI - AI Backend Service
-FastAPI application integrating faster-whisper STT and Google Gemini Interactions API for ESP32-S3.
+FastAPI application integrating faster-whisper STT with Local Ollama LLM (and optional Google Gemini) for ESP32-S3.
 """
 
 import base64
@@ -9,9 +9,12 @@ import json
 import logging
 import os
 import re
+import threading
+import urllib.error
 import urllib.request
 import wave
-from typing import Literal, Optional
+from contextlib import asynccontextmanager
+from typing import Any, Literal, Optional
 
 import numpy as np
 from dotenv import load_dotenv
@@ -28,6 +31,7 @@ logger = logging.getLogger("holoai-backend")
 load_dotenv()
 
 # Environment configurations
+LLM_BACKEND = os.getenv("LLM_BACKEND", "auto").strip().lower()  # "ollama", "auto", "gemini", "offline"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 FALLBACK_MODELS = [
@@ -40,8 +44,12 @@ WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "base.en").strip()
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip()
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip()
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "en").strip()  # "" or "auto" for multilingual/Hindi
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip()
+OLLAMA_URL = (os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "22.0"))
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "15m").strip() or "15m"
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "220"))
 MIN_AUDIO_RMS = float(os.getenv("MIN_AUDIO_RMS", "120.0"))
 
 ALLOWED_COLORS = {
@@ -87,10 +95,11 @@ if STT_BACKEND == "faster-whisper":
     except Exception as e:
         logger.warning("Could not load faster-whisper (%s). Will fall back to Gemini STT.", e)
 
-# Initialize Google GenAI Clients (v1/default for LLM Interactions, v1beta for gemini-3.5-transcribe)
+# Initialize Google GenAI Clients only when cloud Gemini is enabled
 gemini_client = None
 gemini_transcribe_client = None
-if GEMINI_API_KEY and GEMINI_API_KEY != "your_gemini_api_key_here":
+use_cloud_gemini = LLM_BACKEND in ("auto", "gemini")
+if use_cloud_gemini and GEMINI_API_KEY and GEMINI_API_KEY != "your_gemini_api_key_here":
     try:
         from google import genai
         from google.genai import types
@@ -110,12 +119,102 @@ if GEMINI_API_KEY and GEMINI_API_KEY != "your_gemini_api_key_here":
     except Exception as e:
         logger.warning("Failed to initialize Google GenAI client: %s", e)
 else:
-    logger.warning("GEMINI_API_KEY not configured. Running with deterministic + local fallback.")
+    logger.info("Cloud Gemini disabled (LLM_BACKEND=%s). Using Local Ollama / deterministic rules.", LLM_BACKEND)
+
+
+def fetch_ollama_models(timeout: float = 1.5) -> list[dict[str, Any]]:
+    """Queries the local Ollama server for installed models."""
+    try:
+        req = urllib.request.Request(f"{OLLAMA_URL}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("models", [])
+        return models if isinstance(models, list) else []
+    except Exception:
+        return []
+
+
+def _is_embedding_model(model_info: dict[str, Any]) -> bool:
+    name = str(model_info.get("name", "")).lower()
+    caps = model_info.get("capabilities") or []
+    return "embed" in name or caps == ["embedding"]
+
+
+def resolve_ollama_model() -> tuple[Optional[str], bool]:
+    """
+    Determines the best local Ollama model to use.
+    Returns (model_name, ollama_reachable).
+    """
+    models = fetch_ollama_models(timeout=1.5)
+    reachable = bool(models)
+    explicit = OLLAMA_MODEL if OLLAMA_MODEL and OLLAMA_MODEL.lower() != "auto" else ""
+
+    if explicit:
+        return explicit, reachable
+
+    candidates = [m for m in models if not _is_embedding_model(m) and m.get("name")]
+    if not candidates:
+        return None, reachable
+
+    # Prefer general fast chat models over large >10 GB or vision-heavy models for ESP32 latency
+    def _rank(m: dict[str, Any]) -> tuple[int, int, str]:
+        name = str(m.get("name", "")).lower()
+        size_bytes = int(m.get("size") or 0)
+        too_big = 1 if size_bytes > 10_000_000_000 else 0
+        is_vl = 1 if "vl" in name else 0
+        return (too_big, is_vl, str(size_bytes).zfill(15) + name)
+
+    best = sorted(candidates, key=_rank)[0]
+    return str(best["name"]), True
+
+
+def warmup_ollama_background() -> None:
+    """Preloads the selected local Ollama model into memory without blocking server startup."""
+    if LLM_BACKEND == "offline":
+        return
+    if LLM_BACKEND == "gemini" and gemini_client:
+        return
+    if LLM_BACKEND == "auto" and gemini_client:
+        return
+
+    model_name, reachable = resolve_ollama_model()
+    if not model_name or not reachable:
+        logger.warning(
+            "Local Ollama not reachable or no chat models found at %s (LLM_BACKEND=%s).",
+            OLLAMA_URL,
+            LLM_BACKEND,
+        )
+        return
+
+    def _preload():
+        try:
+            payload = json.dumps({"model": model_name, "prompt": "", "keep_alive": OLLAMA_KEEP_ALIVE}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{OLLAMA_URL}/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=max(OLLAMA_TIMEOUT, 30.0)):
+                pass
+            logger.info("Local Ollama model '%s' preloaded into memory (keep_alive=%s).", model_name, OLLAMA_KEEP_ALIVE)
+        except Exception as exc:
+            logger.warning("Local Ollama warmup skipped (%s).", exc)
+
+    threading.Thread(target=_preload, daemon=True, name="ollama-warmup").start()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    warmup_ollama_background()
+    yield
+
 
 app = FastAPI(
     title="HoloAI Assistant Backend",
-    version="1.1.0",
-    description="Speech recognition, intent analysis, and hardware command server for ESP32-S3 HoloAI",
+    version="1.2.0",
+    description="Speech recognition, Local Ollama / Gemini intent analysis, and hardware command server for ESP32-S3 HoloAI",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -139,7 +238,7 @@ class DeviceResponse(BaseModel):
     beep_pattern: Literal["confirm", "alert", "error", "startup", "none"] = "confirm"
 
 
-class GeminiIntentPayload(BaseModel):
+class IntentPayload(BaseModel):
     type: Literal["device_command", "ai_response"] = Field(
         description="Use device_command for LED/alert/status/clear actions; ai_response for questions and greetings."
     )
@@ -149,14 +248,35 @@ class GeminiIntentPayload(BaseModel):
     color: Optional[
         Literal["red", "green", "blue", "yellow", "cyan", "magenta", "white", "orange", "off"]
     ] = Field(default="cyan", description="RGB LED color to show.")
-    display_title: str = Field(description="Short uppercase header, max 14 chars.")
+    display_title: str = Field(description="Short uppercase ASCII header, max 14 chars.")
     display_text: str = Field(
-        description="Concise response for a 128x160 TFT display, max 200 characters."
+        description="Concise plain ASCII answer for a 128x160 TFT display, max 160 characters."
     )
     beep: bool = Field(default=True, description="Whether to play confirmation beep.")
     beep_pattern: Literal["confirm", "alert", "error", "none"] = Field(
         default="confirm", description="Buzzer pattern."
     )
+
+
+GeminiIntentPayload = IntentPayload
+
+
+def to_tft_ascii(text: str) -> str:
+    """Normalizes quotes/dashes and removes non-ASCII symbols unsupported by ST7735 fonts."""
+    if not text:
+        return ""
+    replacements = {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2026": "...",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text.encode("ascii", "ignore").decode("ascii")
 
 
 class TextRequest(BaseModel):
@@ -280,45 +400,49 @@ def match_allowlisted_command(text: str) -> Optional[DeviceResponse]:
 
 
 def rule_based_fallback(text: str) -> DeviceResponse:
-    """Offline rule-based fallback when both cloud Gemini and optional local LLM are unavailable."""
+    """Offline rule-based fallback when both Local Ollama and optional Cloud Gemini are unavailable."""
     cmd = match_allowlisted_command(text)
     if cmd:
         return cmd
 
     norm = text.lower().strip()
-    if any(k in norm for k in ("alert", "emergency", "danger", "intruder", "warning")):
-        return DeviceResponse(
-            transcription=text,
-            type="device_command",
-            action="alert_mode",
-            color="red",
-            display_title="SECURITY ALERT",
-            display_text="Emergency alert active!",
-            beep=True,
-            beep_pattern="alert",
-        )
-    if any(k in norm for k in ("status", "wifi", "network")):
-        return DeviceResponse(
-            transcription=text,
-            type="device_command",
-            action="system_status",
-            color="cyan",
-            display_title="SYSTEM STATUS",
-            display_text="ESP32-S3 N16R8 Online. Backend Active.",
-            beep=True,
-            beep_pattern="confirm",
-        )
-    if any(k in norm for k in ("clear", "reset", "idle", "home")):
-        return DeviceResponse(
-            transcription=text,
-            type="device_command",
-            action="clear_screen",
-            color="blue",
-            display_title="HOLO/OS",
-            display_text="Returned to idle screen.",
-            beep=True,
-            beep_pattern="confirm",
-        )
+    is_question = norm.startswith(
+        ("what ", "why ", "how ", "who ", "when ", "where ", "explain ", "define ", "describe ", "tell me ")
+    ) or norm.endswith("?")
+    if not is_question:
+        if any(k in norm for k in ("alert", "emergency", "danger", "intruder", "warning")):
+            return DeviceResponse(
+                transcription=text,
+                type="device_command",
+                action="alert_mode",
+                color="red",
+                display_title="SECURITY ALERT",
+                display_text="Emergency alert active!",
+                beep=True,
+                beep_pattern="alert",
+            )
+        if any(k in norm for k in ("status", "wifi", "network")):
+            return DeviceResponse(
+                transcription=text,
+                type="device_command",
+                action="system_status",
+                color="cyan",
+                display_title="SYSTEM STATUS",
+                display_text="ESP32-S3 N16R8 Online. Backend Active.",
+                beep=True,
+                beep_pattern="confirm",
+            )
+        if any(k in norm for k in ("clear", "reset", "idle", "home")):
+            return DeviceResponse(
+                transcription=text,
+                type="device_command",
+                action="clear_screen",
+                color="blue",
+                display_title="HOLO/OS",
+                display_text="Returned to idle screen.",
+                beep=True,
+                beep_pattern="confirm",
+            )
     if any(k in norm for k in ("hello holo", "hi holo", "hey holo", "hello", "good morning", "good evening")):
         return DeviceResponse(
             transcription=text,
@@ -338,34 +462,57 @@ def rule_based_fallback(text: str) -> DeviceResponse:
         color="cyan",
         display_title="HOLO RESPONSE",
         display_text=smart_truncate(
-            f"Heard: '{text}'. Cloud AI unavailable right now; offline command mode active."
+            f"Heard: '{to_tft_ascii(text)}'. AI engine unavailable right now; offline command mode active."
         ),
         beep=True,
         beep_pattern="confirm",
     )
 
 
+def _text_allows_hardware_action(text: str) -> bool:
+    """Prevents general Q&A utterances from accidentally triggering LED or siren actions."""
+    norm = re.sub(r"[^\w\s?]", " ", text.lower()).strip()
+    if norm.endswith("?") or norm.startswith(
+        ("what ", "why ", "how ", "who ", "when ", "where ", "explain ", "define ", "describe ", "tell me ")
+    ):
+        return False
+    hw_keywords = (
+        "light", "led", "lamp", "color", "glow",
+        "alert", "emergency", "security", "alarm", "siren",
+        "status", "clear", "reset", "idle",
+    )
+    return any(k in norm for k in hw_keywords)
+
+
 def sanitize_llm_payload(text: str, data: dict) -> DeviceResponse:
-    """Validates and normalizes LLM output against strict device allowlists."""
+    """Validates and normalizes LLM output against strict device allowlists and TFT ASCII limits."""
     action = str(data.get("action", "none")).strip().lower()
     if action not in ALLOWED_ACTIONS:
         action = "none"
 
+    if action != "none" and not _text_allows_hardware_action(text):
+        action = "none"
+
     resp_type = str(data.get("type", "ai_response")).strip().lower()
-    if resp_type not in ("device_command", "ai_response"):
-        resp_type = "device_command" if action != "none" else "ai_response"
+    if action == "none":
+        resp_type = "ai_response"
+    elif resp_type not in ("device_command", "ai_response"):
+        resp_type = "device_command"
 
     default_color = "red" if action == "alert_mode" else ("blue" if action == "clear_screen" else "cyan")
-    color = normalize_color(data.get("color"), default=default_color)
+    if action == "none":
+        color = "blue" if any(g in text.lower() for g in ("hello", "hi ", "good morning", "good evening")) else "cyan"
+    else:
+        color = normalize_color(data.get("color"), default=default_color)
 
     beep_pattern = str(data.get("beep_pattern", "confirm")).strip().lower()
-    if beep_pattern not in ALLOWED_BEEP_PATTERNS:
-        beep_pattern = "alert" if action == "alert_mode" else "confirm"
-    if action != "alert_mode" and beep_pattern == "none":
+    if action == "alert_mode":
+        beep_pattern = "alert"
+    elif beep_pattern not in ALLOWED_BEEP_PATTERNS or beep_pattern in ("none", "alert"):
         beep_pattern = "confirm"
 
-    title = str(data.get("display_title") or "HOLO/AI").strip().upper()[:14] or "HOLO/AI"
-    display_text = smart_truncate(str(data.get("display_text") or ""), max_len=220)
+    title = to_tft_ascii(str(data.get("display_title") or "HOLO/AI")).strip().upper()[:14] or "HOLO/AI"
+    display_text = smart_truncate(to_tft_ascii(str(data.get("display_text") or "")), max_len=200)
     if not display_text:
         display_text = "Command processed."
 
@@ -382,115 +529,164 @@ def sanitize_llm_payload(text: str, data: dict) -> DeviceResponse:
     )
 
 
-def process_with_ollama(text: str, system_prompt: str) -> Optional[DeviceResponse]:
-    """Optional local Ollama fallback when configured via OLLAMA_MODEL."""
-    if not OLLAMA_MODEL:
-        return None
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\n", "", cleaned)
+        cleaned = re.sub(r"\n```$", "", cleaned).strip()
     try:
-        payload = json.dumps(
-            {
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"User command: {text}"},
-                ],
-                "format": "json",
-                "stream": False,
-            }
-        ).encode("utf-8")
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
+
+
+def process_with_ollama(text: str, system_prompt: str) -> Optional[DeviceResponse]:
+    """Queries the local Ollama LLM server with structured JSON output and automatic model resolution."""
+    model_name, reachable = resolve_ollama_model()
+    if not model_name:
+        logger.warning("No local Ollama chat model configured or installed at %s.", OLLAMA_URL)
+        return None
+    if not reachable and OLLAMA_MODEL.lower() in ("", "auto"):
+        logger.warning("Local Ollama daemon is unreachable at %s.", OLLAMA_URL)
+        return None
+
+    schema = IntentPayload.model_json_schema()
+    base_body = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"User input: {text}"},
+        ],
+        "stream": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": {
+            "temperature": 0.2,
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": OLLAMA_NUM_PREDICT,
+        },
+    }
+
+    for fmt in (schema, "json"):
+        payload = json.dumps({**base_body, "format": fmt}).encode("utf-8")
         req = urllib.request.Request(
             f"{OLLAMA_URL}/api/chat",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        raw = body.get("message", {}).get("content", "")
-        if raw:
-            logger.info("Local Ollama (%s) succeeded.", OLLAMA_MODEL)
-            return sanitize_llm_payload(text, json.loads(raw))
-    except Exception as e:
-        logger.warning("Local Ollama fallback failed (%s).", e)
+        try:
+            with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            raw = body.get("message", {}).get("content", "")
+            if raw:
+                parsed = _extract_json_object(raw)
+                logger.info("Local Ollama (%s) succeeded.", model_name)
+                return sanitize_llm_payload(text, parsed)
+        except urllib.error.HTTPError as http_err:
+            if http_err.code == 400 and fmt != "json":
+                logger.debug("Ollama rejected JSON schema format; retrying with format='json'.")
+                continue
+            logger.warning("Local Ollama HTTP error (%s): %s", model_name, http_err)
+            return None
+        except Exception as exc:
+            logger.warning("Local Ollama request failed (%s): %s", model_name, exc)
+            return None
+    return None
+
+
+def _run_gemini_intent(text: str, system_prompt: str) -> Optional[DeviceResponse]:
+    if not gemini_client:
+        return None
+    from google.genai import types
+
+    candidate_models = []
+    for m in [MODEL_NAME, *FALLBACK_MODELS]:
+        if m and m not in candidate_models:
+            candidate_models.append(m)
+
+    schema = IntentPayload.model_json_schema()
+    gen_config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        response_mime_type="application/json",
+        response_schema=IntentPayload,
+    )
+    for model_id in candidate_models:
+        try:
+            response = gemini_client.models.generate_content(
+                model=model_id,
+                contents=f"User command: {text}",
+                config=gen_config,
+            )
+            parsed = _extract_json_object(response.text or "")
+            logger.info("Gemini generate_content (%s) succeeded.", model_id)
+            return sanitize_llm_payload(text, parsed)
+        except Exception as e:
+            logger.warning("generate_content '%s' failed (%s). Trying interactions...", model_id, e)
+
+        try:
+            interaction = gemini_client.interactions.create(
+                model=model_id,
+                system_instruction=system_prompt,
+                input=f"User command: {text}",
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+                store=False,
+            )
+            parsed = _extract_json_object(interaction.output_text or "")
+            logger.info("Gemini Interactions (%s) succeeded.", model_id)
+            return sanitize_llm_payload(text, parsed)
+        except Exception as e:
+            logger.warning("Model '%s' failed (%s). Trying next fallback...", model_id, e)
     return None
 
 
 def process_command_text(text: str) -> DeviceResponse:
-    """Routes explicit hardware commands fast-path, then Gemini Interactions API with structured output."""
+    """Routes explicit commands fast-path (<2ms), then dispatches to Local Ollama or optional Gemini."""
     direct_cmd = match_allowlisted_command(text)
     if direct_cmd:
         logger.info("Matched deterministic command: action=%s color=%s", direct_cmd.action, direct_cmd.color)
         return direct_cmd
 
     system_prompt = (
-        "You are HoloAI, an intelligent voice assistant running on an ESP32-S3 with a 128x160 TFT display, "
-        "RGB LED, and buzzer. Classify the user's utterance into an allowlisted hardware command or a concise "
-        "knowledge response. Rules:\n"
-        "1. Allowed actions: set_led, alert_mode, system_status, clear_screen, none.\n"
-        "2. Allowed colors: red, green, blue, yellow, cyan, magenta, white, orange, off.\n"
-        "3. For greetings ('Hello Holo') or general questions ('What is AI?'), set type='ai_response', "
-        "action='none', color='cyan' (or 'blue' for greeting), beep=true, beep_pattern='confirm'.\n"
-        "4. Keep display_title <= 14 uppercase characters and display_text clear, accurate, and <= 180 characters."
+        "You are HoloAI, a concise voice assistant on an ESP32-S3 with a 128x160 TFT display, RGB LED, and buzzer. "
+        "Output JSON matching this exact schema: "
+        '{"type":"ai_response|device_command","action":"none|set_led|alert_mode|system_status|clear_screen",'
+        '"color":"cyan|blue|red|green|yellow|magenta|white|orange|off","display_title":"<=14 UPPERCASE ASCII",'
+        '"display_text":"<=160 plain ASCII chars","beep":true,"beep_pattern":"confirm|alert|error|none"}.\n'
+        "Rules:\n"
+        "1. For questions, explanations, jokes, or greetings, ALWAYS use type='ai_response', action='none', "
+        "color='cyan' (or 'blue' for greeting), beep=true, beep_pattern='confirm'.\n"
+        "2. Only use set_led/alert_mode/system_status/clear_screen if the user explicitly asked for hardware control.\n"
+        "3. Use plain ASCII only (no emojis, no markdown) and keep display_text under 160 characters (1-2 clear sentences)."
     )
 
+    if LLM_BACKEND in ("ollama", "local"):
+        ollama_resp = process_with_ollama(text, system_prompt)
+        if ollama_resp:
+            return ollama_resp
+        return rule_based_fallback(text)
+
+    if LLM_BACKEND == "gemini":
+        gem_resp = _run_gemini_intent(text, system_prompt)
+        if gem_resp:
+            return gem_resp
+        return rule_based_fallback(text)
+
+    if LLM_BACKEND == "offline":
+        return rule_based_fallback(text)
+
+    # LLM_BACKEND == "auto": prefer Gemini only if a real key is configured; otherwise Local Ollama first
     if gemini_client:
-        from google.genai import types
-
-        candidate_models = []
-        for m in [MODEL_NAME, *FALLBACK_MODELS]:
-            if m and m not in candidate_models:
-                candidate_models.append(m)
-
-        schema = GeminiIntentPayload.model_json_schema()
-        gen_config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=GeminiIntentPayload,
-        )
-        for model_id in candidate_models:
-            # 1. Try generate_content (fast unary endpoint, >=10s deadline)
-            try:
-                response = gemini_client.models.generate_content(
-                    model=model_id,
-                    contents=f"User command: {text}",
-                    config=gen_config,
-                )
-                raw_output = (response.text or "").strip()
-                if not raw_output:
-                    raise ValueError("Empty model response")
-                if raw_output.startswith("```"):
-                    raw_output = re.sub(r"^```[a-zA-Z]*\n", "", raw_output)
-                    raw_output = re.sub(r"\n```$", "", raw_output)
-                parsed = json.loads(raw_output)
-                logger.info("Gemini generate_content (%s) succeeded.", model_id)
-                return sanitize_llm_payload(text, parsed)
-            except Exception as e:
-                logger.warning("generate_content '%s' failed (%s). Trying interactions...", model_id, e)
-
-            # 2. Try Interactions API as secondary path for the same model
-            try:
-                interaction = gemini_client.interactions.create(
-                    model=model_id,
-                    system_instruction=system_prompt,
-                    input=f"User command: {text}",
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": schema,
-                    },
-                    store=False,
-                )
-                raw_output = (interaction.output_text or "").strip()
-                if not raw_output:
-                    raise ValueError("Empty model response")
-                if raw_output.startswith("```"):
-                    raw_output = re.sub(r"^```[a-zA-Z]*\n", "", raw_output)
-                    raw_output = re.sub(r"\n```$", "", raw_output)
-                parsed = json.loads(raw_output)
-                logger.info("Gemini Interactions (%s) succeeded.", model_id)
-                return sanitize_llm_payload(text, parsed)
-            except Exception as e:
-                logger.warning("Model '%s' failed (%s). Trying next fallback...", model_id, e)
+        gem_resp = _run_gemini_intent(text, system_prompt)
+        if gem_resp:
+            return gem_resp
 
     ollama_resp = process_with_ollama(text, system_prompt)
     if ollama_resp:
@@ -607,10 +803,27 @@ def transcribe_audio_bytes(audio_bytes: bytes) -> str:
 
 @app.get("/")
 def read_root():
+    ollama_model, ollama_ok = resolve_ollama_model()
+    if LLM_BACKEND == "offline":
+        engine = "offline_rule_based"
+    elif LLM_BACKEND in ("ollama", "local"):
+        engine = f"ollama:{ollama_model}" if ollama_model else "offline_rule_based"
+    elif LLM_BACKEND == "gemini":
+        engine = MODEL_NAME if gemini_client else "offline_rule_based"
+    elif gemini_client:
+        engine = MODEL_NAME
+    elif ollama_model:
+        engine = f"ollama:{ollama_model}"
+    else:
+        engine = "offline_rule_based"
+
     return {
         "device": "HoloAI ESP32-S3 Assistant",
         "stt_engine": "faster-whisper" if (STT_BACKEND == "faster-whisper" and whisper_model) else "gemini-3.5-transcribe",
-        "llm_engine": MODEL_NAME if gemini_client else ("ollama" if OLLAMA_MODEL else "offline_rule_based"),
+        "llm_backend": LLM_BACKEND,
+        "llm_engine": engine,
+        "ollama_available": ollama_ok,
+        "ollama_model": ollama_model,
         "status": "ready",
     }
 

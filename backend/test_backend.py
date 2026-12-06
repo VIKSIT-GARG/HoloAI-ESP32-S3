@@ -9,7 +9,7 @@ import struct
 import wave
 
 from fastapi.testclient import TestClient
-from main import ALLOWED_COLORS, app
+from main import ALLOWED_COLORS, app, sanitize_llm_payload
 
 client = TestClient(app)
 
@@ -40,8 +40,10 @@ def test_health_and_root():
 
     root = client.get("/")
     assert root.status_code == 200
-    assert root.json()["status"] == "ready"
-    print("✓ Health & root endpoints passed")
+    body = root.json()
+    assert body["status"] == "ready"
+    assert "llm_backend" in body and "llm_engine" in body
+    print("✓ Health & root endpoints passed:", body)
 
 
 def test_chat_allowlisted_commands():
@@ -94,9 +96,32 @@ def test_chat_ai_question():
     data = res.json()
     assert data["type"] == "ai_response"
     assert data["action"] == "none"
+    assert data["beep_pattern"] == "confirm"
     assert len(data["display_text"]) > 10
+    assert data["display_text"].isascii()
     assert data["beep"] is True
     print("✓ AI question passed:", data)
+
+
+def test_sanitizer_guards():
+    # Ensure a small local LLM accidentally returning alert_mode + emoji on a Q&A cannot fire sirens
+    guarded = sanitize_llm_payload(
+        "What is photosynthesis?",
+        {
+            "type": "device_command",
+            "action": "alert_mode",
+            "color": "red",
+            "display_title": "Photo\U0001f680",
+            "display_text": "Plants convert sunlight \u2014 energy \u2728",
+            "beep": True,
+            "beep_pattern": "alert",
+        },
+    )
+    assert guarded.action == "none"
+    assert guarded.type == "ai_response"
+    assert guarded.beep_pattern == "confirm"
+    assert guarded.display_text.isascii() and guarded.display_title.isascii()
+    print("✓ Local LLM safety/ASCII sanitizer passed:", guarded.model_dump())
 
 
 def test_audio_endpoints():
@@ -123,6 +148,7 @@ def test_audio_endpoints():
 if __name__ == "__main__":
     test_health_and_root()
     test_chat_allowlisted_commands()
+    test_sanitizer_guards()
     test_chat_ai_question()
     test_audio_endpoints()
     print("\nAll backend verification tests passed!")

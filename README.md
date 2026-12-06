@@ -6,11 +6,11 @@ An intelligent embedded system integrating voice recognition, AI reasoning, real
 
 ## 1. Project Overview
 
-**HoloAI** captures spoken audio commands using an **INMP441 digital I2S microphone**, buffers 16 kHz 16-bit PCM audio in **8 MB Octal PSRAM**, sends it over Wi-Fi to a **FastAPI AI backend** (`faster-whisper` + **Google Gemini Interactions API** via `google-genai`), and responds through a **1.8-inch TFT SPI display (ST7735S 128×160)**, a PWM **RGB LED**, and a **buzzer**.
+**HoloAI** captures spoken audio commands using an **INMP441 digital I2S microphone**, buffers 16 kHz 16-bit PCM audio in **8 MB Octal PSRAM**, sends it over Wi-Fi to a **FastAPI AI backend** (`faster-whisper` + **Local Ollama LLM** or optional **Google Gemini**), and responds through a **1.8-inch TFT SPI display (ST7735S 128×160)**, a PWM **RGB LED**, and a **buzzer**.
 
 ### Key Features
 - **I2S Digital Audio + Pre-Roll VAD:** 16 kHz 16-bit mono PCM capture with a 400 ms PSRAM pre-roll ring buffer (so hands-free Voice Activity Detection never clips the first syllable) plus instant Push-to-Talk via the onboard **BOOT** button (`GPIO 0`).
-- **Modern Gemini Interactions API + Local STT:** Local `faster-whisper` (`base.en` or multilingual `base`/`small` for Hindi/Hinglish) with `gemini-3.5-transcribe` (`v1beta`) fallback, paired with `gemini-3.5-flash-lite` / `gemini-3.8-flash` structured JSON output, fast-path allowlisted hardware command matching, optional local Ollama fallback, and an offline rule-based engine.
+- **Local-First AI Backend (No API Key Required):** Local `faster-whisper` (`base.en` or multilingual `base`/`small` for Hindi/Hinglish) paired with **Local Ollama** (`LLM_BACKEND=ollama`, automatic model selection, structured JSON output, and startup VRAM warmup), fast-path allowlisted hardware command matching, optional Google Gemini support, and a deterministic offline rule engine.
 - **Non-Blocking Dual-Core Firmware:** HTTP uploads run on Core 0 while Core 1 drives 30 FPS double-buffered **LovyanGFX** animations (blinking cyber eyes, 7-bar audio spectrum visualizer, rotating radar spinner, word-wrapped multi-page response cards, and flashing security alert screen).
 - **True PWM RGB LED & Audio Feedback:** LEDC PWM channels drive full RGB colors (including orange, yellow, cyan, magenta) with persistent user LED color overrides and distinct buzzer confirmation/error/siren patterns.
 
@@ -79,14 +79,16 @@ Two PlatformIO environments are provided:
 
 ## 5. Quickstart Guide
 
-### Step 1: Set Up and Run the AI Backend
+### Step 1: Set Up and Run the Local AI Backend
 
 ```bash
 cd /home/viksit/Projects/iiotproject/backend
 uv venv .venv && source .venv/bin/activate
 uv pip install -r requirements.txt
 cp .env.example .env
-# Add your GEMINI_API_KEY in .env (optional: offline fallback works without it)
+# Install Ollama (https://ollama.com) and pull a fast local chat model (no API key needed):
+#   ollama pull qwen2.5-coder:7b   # (or qwen2.5:3b / llama3.2)
+# Or leave OLLAMA_MODEL blank in .env to auto-detect an installed Ollama model.
 python main.py
 ```
 
